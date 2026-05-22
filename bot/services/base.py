@@ -3,6 +3,13 @@ from typing import List, Dict, Optional, Any
 from dataclasses import dataclass
 
 
+def normalize_article(article: str) -> str:
+    """Нормализует артикул для сравнения: только буквы/цифры в верхнем регистре."""
+    if article is None:
+        return ""
+    return "".join(ch for ch in str(article).upper() if ch.isalnum())
+
+
 @dataclass
 class PartItem:
     """Модель запчасти"""

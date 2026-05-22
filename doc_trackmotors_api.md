@@ -108,5 +108,5 @@ IntervalPo   string (ISO 8601 time)   Конец интервала достав
 
 ## Page 19
 
-8. Тестовые данные  Поле   Значение  login   0c3294d8  password   1qaz@WSX333
+8. Тестовые данные  Поле   Значение  login   <TMTR_LOGIN> password   <TMTR_PASSWORD>
 

@@ -24,7 +24,6 @@ class Config:
     ETSP_LOGIN: str = os.getenv("ETSP_LOGIN", "")
     ETSP_PASSWORD: str = os.getenv("ETSP_PASSWORD", "")
 
-    # TMTR API
     TMTR_LOGIN: str = os.getenv("TMTR_LOGIN", "")
     TMTR_PASSWORD: str = os.getenv("TMTR_PASSWORD", "")
     

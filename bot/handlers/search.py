@@ -9,15 +9,177 @@ from ..keyboards.reply import MainKeyboard
 from ..database import Database
 from ..services.etsp_provider import ETSPProvider
 from ..services.tmtr_provider import TMTRProvider
+from ..services.base import normalize_article
 from ..config import Config
 
 router = Router(name="search")
 logger = logging.getLogger(__name__)
 
+RESULT_EXACT = "exact"
+RESULT_ANALOG = "analog"
+RESULT_IRRELEVANT = "irrelevant"
+
+PROVIDER_LABELS = {
+    "ETSP": "ETSP/Omega",
+    "TMTR": "TMTR",
+}
+
+RESULT_LABELS = {
+    RESULT_EXACT: "✅ Точное совпадение",
+    RESULT_ANALOG: "🔁 Аналог",
+}
+
 
 class SearchStates(StatesGroup):
     """Состояния для поиска запчастей"""
     waiting_for_article = State()
+
+
+def _quantity_value(quantity) -> int:
+    if isinstance(quantity, str):
+        if ">" in quantity:
+            return 100
+        return int(quantity) if quantity.isdigit() else 0
+    try:
+        return int(quantity or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _format_price(price) -> str:
+    try:
+        return f"{float(price):,.2f} ₽"
+    except (TypeError, ValueError):
+        return str(price)
+
+
+def _price_value(price) -> float:
+    try:
+        return float(price or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _classify_part(part: dict, provider: str, query_norm: str) -> str:
+    article_norm = normalize_article(part.get("article", ""))
+    provider_marks_analog = bool(part.get("is_analog"))
+
+    # ETSP/Omega не режем по строгому сравнению артикула.
+    # Omega может вернуть 8517013 вместо 8517013SX, но это всё равно результат Omega.
+    if provider == "ETSP":
+        if provider_marks_analog:
+            return RESULT_ANALOG
+        return RESULT_EXACT
+
+    # TMTR проверяем строго.
+    if article_norm and article_norm == query_norm:
+        return RESULT_EXACT
+
+    if provider_marks_analog:
+        return RESULT_ANALOG
+
+    return RESULT_IRRELEVANT
+
+def _prepare_part(part, provider: str, query_norm: str) -> dict:
+    part_dict = part.__dict__.copy()
+    extra_data = dict(part.extra_data or {})
+    extra_data["provider"] = provider
+    part_dict["extra_data"] = extra_data
+    part_dict["article_normalized"] = normalize_article(part_dict.get("article", ""))
+
+    result_type = _classify_part(part_dict, provider, query_norm)
+    part_dict["result_type"] = result_type
+    part_dict["exact_match"] = result_type == RESULT_EXACT
+    if result_type == RESULT_ANALOG:
+        part_dict["is_analog"] = True
+    return part_dict
+
+def _collect_provider_parts(search_result, provider: str, query_norm: str, seen: set):
+    stats = {"raw": 0, "exact": 0, "analog": 0, "filtered": 0}
+    parts = []
+
+    if not search_result:
+        logger.info("%s result is None", provider)
+        return parts, stats
+
+    if not search_result.success:
+        logger.info(
+            "%s result failed: error=%s",
+            provider,
+            search_result.error_message
+        )
+        return parts, stats
+
+    if not search_result.parts:
+        logger.info("%s result has no parts", provider)
+        return parts, stats
+
+    stats["raw"] = len(search_result.parts)
+
+    for part in search_result.parts:
+        part_dict = _prepare_part(part, provider, query_norm)
+        extra_data = part_dict.get("extra_data", {})
+
+        key = (
+            provider,
+            part_dict.get("article_normalized", ""),
+            part_dict.get("manufacturer", ""),
+            part_dict.get("name", ""),
+            extra_data.get("stock_identifier"),
+            extra_data.get("stock_name"),
+            part_dict.get("price"),
+        )
+
+        if key in seen:
+            continue
+
+        seen.add(key)
+
+        result_type = part_dict.get("result_type")
+
+        # ВАЖНО: Omega не отбрасываем как irrelevant.
+        # Если Omega вернула деталь, показываем ее.
+        if provider == "ETSP" and result_type == RESULT_IRRELEVANT:
+            result_type = RESULT_ANALOG if part_dict.get("is_analog") else RESULT_EXACT
+            part_dict["result_type"] = result_type
+            part_dict["exact_match"] = result_type == RESULT_EXACT
+
+        # Строго фильтруем только TMTR и остальные провайдеры.
+        if result_type == RESULT_IRRELEVANT:
+            stats["filtered"] += 1
+            continue
+
+        stats[result_type] += 1
+        parts.append(part_dict)
+
+    logger.info(
+        "%s collected: raw=%d displayed=%d exact=%d analog=%d filtered=%d",
+        provider,
+        stats["raw"],
+        len(parts),
+        stats["exact"],
+        stats["analog"],
+        stats["filtered"]
+    )
+
+    return parts, stats
+
+
+def _sort_parts(parts: list) -> list:
+    type_rank = {RESULT_EXACT: 0, RESULT_ANALOG: 1}
+
+    def sort_key(part):
+        quantity = _quantity_value(part.get("quantity", 0))
+        return (
+            type_rank.get(part.get("result_type"), 9),
+            0 if quantity > 0 else 1,
+            -quantity,
+            part.get("extra_data", {}).get("provider", ""),
+            part.get("manufacturer", ""),
+            part.get("article", ""),
+        )
+
+    return sorted(parts, key=sort_key)
 
 
 # Глобальный экземпляр ETSP (чтобы не создавать каждый раз)
@@ -83,17 +245,32 @@ async def process_article(message: Message, state: FSMContext, db: Database):
     
     article = message.text.strip()
 
-    if not article:
+    query_norm = normalize_article(article)
+
+    if not article or not query_norm:
         await message.answer("❌ Введите корректный артикул")
         return
+
+    if len(query_norm) < 4 or (query_norm.isdigit() and len(query_norm) < 5):
+        await message.answer(
+            "❌ Артикул слишком короткий для достоверного поиска.\n\n"
+            "Введите полный артикул детали.\n"
+            "Например: <code>4326030001</code> или <code>85-17013-SX</code>."
+        )
+        await state.clear()
+        return
+
+    logger.info("Search query received: original=%r normalized=%s", article, query_norm)
 
     progress_msg = await message.answer(
         f"🔎 Ищу запчасть: <code>{article}</code>\n\n⏳ Пожалуйста, подождите..."
     )
 
     try:
-        etsp_provider = get_etsp_provider()
         etsp_results = None
+        tmtr_results = None
+
+        etsp_provider = get_etsp_provider()
         try:
             if not etsp_provider.hash_session:
                 await etsp_provider.connect()
@@ -102,7 +279,6 @@ async def process_article(message: Message, state: FSMContext, db: Database):
             logger.error(f"ETSP search error: {e}")
 
         tmtr_provider = get_tmtr_provider()
-        tmtr_results = None
         try:
             tmtr_results = await tmtr_provider.search_parts(article)
         except Exception as e:
@@ -113,39 +289,59 @@ async def process_article(message: Message, state: FSMContext, db: Database):
         except Exception:
             pass
 
-        all_parts = []
-        etsp_count = 0
-        tmtr_count = 0
         seen_article_provider = set()
-        if etsp_results and etsp_results.success and etsp_results.parts:
-            logger.info(f"ETSP returned {len(etsp_results.parts)} results")
-            for p in etsp_results.parts:
-                p.extra_data['provider'] = 'ETSP'
-                part_dict = p.__dict__
-                key = (part_dict.get('article', ''), 'ETSP', part_dict.get('name', ''))
-                if key not in seen_article_provider:
-                    seen_article_provider.add(key)
-                    logger.info(f"ETSP part: price={p.price}, quantity={p.quantity}")
-                    all_parts.append(part_dict)
-                    etsp_count += 1
-        else:
-            logger.info(f"ETSP returned no results. success={etsp_results.success if etsp_results else 'None'}")
-        if tmtr_results and tmtr_results.success and tmtr_results.parts:
-            logger.info(f"TMTR returned {len(tmtr_results.parts)} results")
-            for p in tmtr_results.parts:
-                p.extra_data['provider'] = 'TMTR'
-                part_dict = p.__dict__
-                key = (part_dict.get('article', ''), 'TMTR', part_dict.get('name', ''))
-                if key not in seen_article_provider:
-                    seen_article_provider.add(key)
-                    all_parts.append(part_dict)
-                    tmtr_count += 1
-        else:
-            logger.info(f"TMTR returned no results. success={tmtr_results.success if tmtr_results else 'None'}")
+        etsp_parts, etsp_stats = _collect_provider_parts(
+            etsp_results,
+            "ETSP",
+            query_norm,
+            seen_article_provider
+        )
+        tmtr_parts, tmtr_stats = _collect_provider_parts(
+            tmtr_results,
+            "TMTR",
+            query_norm,
+            seen_article_provider
+        )
+
+        all_parts = _sort_parts(etsp_parts + tmtr_parts)
+        etsp_count = len(etsp_parts)
+        tmtr_count = len(tmtr_parts)
+        exact_count = sum(1 for p in all_parts if p.get("result_type") == RESULT_EXACT)
+        analog_count = sum(1 for p in all_parts if p.get("result_type") == RESULT_ANALOG)
+        filtered_count = etsp_stats["filtered"] + tmtr_stats["filtered"]
+
+        logger.info(
+            "ETSP filtering: raw=%d exact=%d analog=%d filtered_irrelevant=%d",
+            etsp_stats["raw"],
+            etsp_stats["exact"],
+            etsp_stats["analog"],
+            etsp_stats["filtered"]
+        )
+        logger.info(
+            "TMTR filtering: raw=%d exact=%d analog=%d filtered_irrelevant=%d",
+            tmtr_stats["raw"],
+            tmtr_stats["exact"],
+            tmtr_stats["analog"],
+            tmtr_stats["filtered"]
+        )
+        logger.info(
+            "Search result summary: query=%r normalized=%s displayed=%d exact=%d analog=%d filtered_irrelevant=%d",
+            article,
+            query_norm,
+            len(all_parts),
+            exact_count,
+            analog_count,
+            filtered_count
+        )
 
         if not all_parts:
+            details = ""
+            if filtered_count > 0:
+                details = f"\n\nОтфильтровано нерелевантных результатов: {filtered_count}."
             await message.answer(
                 f"❌ По артикулу <code>{article}</code> ничего не найдено.\n\n"
+                f"Точных совпадений или надежных аналогов нет."
+                f"{details}\n\n"
                 f"Проверьте правильность артикула."
             )
             await state.clear()
@@ -153,12 +349,24 @@ async def process_article(message: Message, state: FSMContext, db: Database):
 
         await state.update_data(
             article=article,
+            article_normalized=query_norm,
             parts=all_parts,
             etsp_count=etsp_count,
-            tmtr_count=tmtr_count
+            tmtr_count=tmtr_count,
+            exact_count=exact_count,
+            analog_count=analog_count,
+            filtered_count=filtered_count
         )
 
         user = await db.get_user(message.from_user.id)
+        if not user and message.from_user.id in Config.ADMIN_IDS:
+            await db.add_user(
+                telegram_id=message.from_user.id,
+                username=message.from_user.username,
+                first_name=message.from_user.first_name,
+                last_name=message.from_user.last_name
+            )
+            user = await db.get_user(message.from_user.id)
         if user:
             await db.add_search(
                 user_id=user["id"],
@@ -168,10 +376,17 @@ async def process_article(message: Message, state: FSMContext, db: Database):
             )
         
         if etsp_results and etsp_results.success:
-            analog_count = sum(1 for p in etsp_results.parts if p.is_analog)
-            print(f"ETSP: всего {len(etsp_results.parts)} деталей, из них аналогов: {analog_count}")
+            for analog in etsp_results.parts:
+                if analog.is_analog and analog.article:
+                    await db.add_analogue(
+                        original_article=article,
+                        analogue_article=analog.article,
+                        provider="ETSP"
+                    )
 
         await show_search_page(message, state, page=0)
+        await state.set_state(None)
+        await message.answer("Поиск запчасти завершён", reply_markup=MainKeyboard.create_stop_search())
 
     except Exception as e:
         try:
@@ -181,17 +396,6 @@ async def process_article(message: Message, state: FSMContext, db: Database):
         await message.answer(f"❌ Ошибка: {e}\n\nПопробуйте позже.")
         await state.clear()
 
-
-        # Сохраняем аналоги из ETSP
-        if etsp_results and etsp_results.success:
-            for analog in etsp_results.parts:
-                if analog.is_analog and analog.article:
-                    await db.add_analogue(
-                        original_article=article,
-                        analogue_article=analog.article,
-                        provider="ETSP"
-                    )
-
 async def show_search_page(message: Message, state: FSMContext, page: int = 0):
     """Показать страницу результатов поиска"""
     data = await state.get_data()
@@ -199,11 +403,14 @@ async def show_search_page(message: Message, state: FSMContext, page: int = 0):
     article = data.get("article", "")
     etsp_count = data.get("etsp_count", 0)
     tmtr_count = data.get("tmtr_count", 0)
+    exact_count = data.get("exact_count", 0)
+    analog_count = data.get("analog_count", 0)
     
     if not parts:
         return
 
-    PAGE_SIZE = Config.PAGE_SIZE
+    settings = data.get("settings", {})
+    PAGE_SIZE = settings.get("page_size", Config.PAGE_SIZE)
     total_pages = (len(parts) - 1) // PAGE_SIZE + 1
 
     start_idx = page * PAGE_SIZE
@@ -212,38 +419,34 @@ async def show_search_page(message: Message, state: FSMContext, page: int = 0):
 
     text = f"🔍 Результаты поиска: {article}\n"
     text += f"📊 Найдено: {len(parts)} шт."
+    if exact_count > 0:
+        text += f" | Точных: {exact_count}"
+    if analog_count > 0:
+        text += f" | Аналогов: {analog_count}"
     if etsp_count > 0:
-        text += f" | ОМЕГА: {etsp_count}"
+        text += f" | ETSP/Omega: {etsp_count}"
     if tmtr_count > 0:
         text += f" | TMTR: {tmtr_count}"
     text += f" | Страница {page + 1}/{total_pages}\n"
+    text += "\n"
     
-    original_parts = [p for p in page_parts if not p.get('is_analog')]
-    analog_parts = [p for p in page_parts if p.get('is_analog')]
-    
-    def sort_key(p):
-        qty = p.get('quantity', 0)
-        if isinstance(qty, str):
-            qty = 100 if '>' in qty else int(qty) if qty.isdigit() else 0
-        return (0 if qty > 0 else 1, -qty)
-    
-    original_parts.sort(key=sort_key)
-    analog_parts.sort(key=sort_key)
-    
-    display_parts = original_parts + analog_parts
+    display_parts = page_parts
     
     idx = start_idx + 1
     for part in display_parts:
         provider = part.get('extra_data', {}).get('provider', 'ETSP')
-        provider_label = '[ОМЕГА]' if provider == 'ETSP' else '[TMTR]'
+        provider_label = f"[{PROVIDER_LABELS.get(provider, provider)}]"
         provider_icon = '🔵' if provider == 'ETSP' else '🟢'
+        result_type = part.get("result_type", RESULT_ANALOG if part.get("is_analog") else RESULT_EXACT)
+        result_label = RESULT_LABELS.get(result_type, "ℹ️ Результат")
 
-        tipo = "🔄" if part.get("is_analog") else "✅"
         name = part.get('name', 'N/A')
         article_code = part.get('article', '')
         
-        text += f"{idx}. {tipo} {provider_icon} {provider_label} {name}\n"
+        text += f"{idx}. {provider_icon} {provider_label} {result_label}\n"
         idx += 1
+        if name:
+            text += f"   🔧 {name}\n"
         text += f"   📦 Артикул: {article_code}\n"
         
         manufacturer = part.get('manufacturer', '')
@@ -269,22 +472,32 @@ async def show_search_page(message: Message, state: FSMContext, page: int = 0):
                             'price': r.get('Price', 0),
                             'status': r.get('RemainsStatusName', 'В наличии')
                         })
+                if not storages:
+                    for r in remains[:3]:
+                        storage = r.get('StorageName', 'Склад')
+                        if storage not in storages:
+                            storages[storage] = []
+                        storages[storage].append({
+                            'manufacturer': r.get('ManufacturerName', 'Неизвестно'),
+                            'price': r.get('Price', 0),
+                            'status': r.get('RemainsStatusName', 'В наличии')
+                        })
                 
                 for storage_name, offers in storages.items():
                     text += f"   📍 {storage_name}\n"
                     for offer in offers[:5]:
-                        if offer['price'] > 0:
+                        if _price_value(offer['price']) > 0:
                             text += f"      🏭 {offer['manufacturer']}\n"
-                            text += f"          💰 {offer['price']:,.2f} ₽ | {offer['status']}\n"
-            elif price > 0:
-                text += f"   💰 {price:,.2f} ₽"
-                if quantity > 0:
+                            text += f"          💰 {_format_price(offer['price'])} | {offer['status']}\n"
+            elif _price_value(price) > 0:
+                text += f"   💰 {_format_price(price)}"
+                if _quantity_value(quantity) > 0:
                     text += f" | {quantity} шт."
                 text += "\n"
         else:
-            if price > 0:
-                text += f"   💰 Цена: {price:,.2f} ₽\n"
-            if quantity > 0:
+            if _price_value(price) > 0:
+                text += f"   💰 Цена: {_format_price(price)}\n"
+            if _quantity_value(quantity) > 0:
                 text += f"   📊 В наличии: {quantity} шт.\n"
             stock_name = part.get('extra_data', {}).get('stock_name', '')
             if stock_name:
@@ -316,7 +529,11 @@ async def show_search_page(message: Message, state: FSMContext, page: int = 0):
 @router.callback_query(F.data == "search_new")
 async def cb_search_new(callback: CallbackQuery, state: FSMContext):
     """Новый поиск"""
+    data = await state.get_data()
+    settings = data.get('settings')
     await state.clear()
+    if settings:
+        await state.update_data(settings=settings)
     try:
         await callback.message.delete()
     except Exception:
@@ -344,23 +561,12 @@ async def cb_search_page(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
 
 @router.message(F.text == "📋 История поиска")
-async def search_history(message: Message, db: Database):
-    user = await db.get_user(message.from_user.id)
-    if not user:
-        await message.answer("🔒 Доступ ограничен")
-        return
-    history = await db.get_search_history(user["id"])
-    if not history:
-        await message.answer("📋 История поиска пуста")
-        return
-    text = "📋 <b>История поиска</b>:\n\n"
-    for h in history[:10]:
-        text += f"🔍 <code>{h['query']}</code> — {h['results_count']} рез. ({h['created_at'][:10]})\n"
-    await message.answer(text)
-
-@router.message(F.text == "📋 История поиска")
 async def search_history(message: Message, db: Database, state: FSMContext):
+    data = await state.get_data()
+    settings = data.get('settings')
     await state.clear()
+    if settings:
+        await state.update_data(settings=settings)
     if message.from_user.id in Config.ADMIN_IDS:
         user = await db.get_user(message.from_user.id)
         if not user:

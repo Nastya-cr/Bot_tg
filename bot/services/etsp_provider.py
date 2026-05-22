@@ -1,7 +1,12 @@
+import asyncio
+import logging
 import requests
 import base64
 from typing import List, Dict, Optional
-from .base import BaseProvider, PartItem, SearchResults
+from .base import BaseProvider, PartItem, SearchResults, normalize_article
+
+
+logger = logging.getLogger(__name__)
 
 
 class ETSPProvider(BaseProvider):
@@ -22,28 +27,7 @@ class ETSPProvider(BaseProvider):
     
     async def connect(self) -> bool:
         """Авторизация """
-        if not self.password:
-            return False
-        
-        url = f"{self.base_url}/Security.svc/Logon"
-        payload = {"Login": self.login, "Password": self.password}
-        
-        try:
-            response = requests.post(url, json=payload, timeout=30)
-            if response.status_code == 200:
-                data = response.json()
-                if data.get("Success"):
-                    self.hash_session = data.get("Data")
-                    self._session = requests.Session()
-                    self._session.headers.update({
-                        "User-Agent": "SearchBot/1.0",
-                        "Content-Type": "application/json",
-                        "Accept": "application/json"
-                    })
-                    return True
-            return False
-        except Exception:
-            return False
+        return await asyncio.to_thread(self._sync_connect)
     
     async def disconnect(self):
         """очистка сессии"""
@@ -88,6 +72,10 @@ class ETSPProvider(BaseProvider):
         """
         Поиск по артикулу
         """
+        return await asyncio.to_thread(self._search_parts_sync, article)
+
+    def _search_parts_sync(self, article: str) -> SearchResults:
+        """Синхронная часть поиска, запускается из async-кода через to_thread."""
         if not self._ensure_connected():
             return SearchResults(
                 success=False,
@@ -125,6 +113,12 @@ class ETSPProvider(BaseProvider):
                 )
             
             items = data.get("Data", {}).get("Items", [])
+            logger.info(
+                "ETSP raw results: query=%r normalized=%s count=%d",
+                article,
+                normalize_article(article),
+                len(items)
+            )
             parts = self._parse_items_with_details(items)
             
             return SearchResults(
@@ -184,6 +178,10 @@ class ETSPProvider(BaseProvider):
                 is_analog=item.get('IsAnalog', False),
                 original_code=None,
                 extra_data={
+                    'provider_code': clean_code,
+                    'encoded_code': code,
+                    'decoded_article': article,
+                    'normalized_article': normalize_article(article),
                     'unique_number': item.get('UniqueNumber'),
                     'group': item.get('Group'),
                     'subgroup': item.get('Subgroup'),
@@ -220,6 +218,10 @@ class ETSPProvider(BaseProvider):
                 is_analog=item.get('IsAnalog', False),
                 original_code=None,
                 extra_data={
+                    'provider_code': clean_code,
+                    'encoded_code': code,
+                    'decoded_article': article,
+                    'normalized_article': normalize_article(article),
                     'unique_number': item.get('UniqueNumber'),
                     'group': item.get('Group'),
                     'subgroup': item.get('Subgroup'),
@@ -286,7 +288,7 @@ class ETSPProvider(BaseProvider):
         """
         Получение информации об остатках по коду
         """
-        return self._get_remains_sync(code)
+        return await asyncio.to_thread(self._get_remains_sync, code)
     
     async def get_part_with_remains(self, code: str) -> Optional[PartItem]:
         """

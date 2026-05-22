@@ -37,6 +37,11 @@ async def cmd_admin(message: Message, db: Database):
 @is_admin()
 async def cmd_requests(message: Message, db: Database):
     """Показать заявки на доступ"""
+    await _show_requests(message, db)
+
+
+async def _show_requests(message: Message, db: Database):
+    """Показать заявки на доступ (без проверки прав)"""
     pending = await db.get_pending_requests()
     
     if not pending:
@@ -126,7 +131,7 @@ async def cb_approve(callback: CallbackQuery, db: Database):
             pass
         
         # Обновляем сообщение админа
-        await cmd_requests(callback.message, db)
+        await _show_requests(callback.message, db)
     else:
         await callback.answer("❌ Ошибка при одобрении", show_alert=True)
 
@@ -159,7 +164,7 @@ async def cb_decline(callback: CallbackQuery, db: Database):
             pass
         
         # Обновляем сообщение админа
-        await cmd_requests(callback.message, db)
+        await _show_requests(callback.message, db)
     else:
         await callback.answer("❌ Ошибка при отклонении", show_alert=True)
 
@@ -169,7 +174,7 @@ async def cb_decline(callback: CallbackQuery, db: Database):
 async def cb_admin_requests(callback: CallbackQuery, db: Database):
     """Кнопка заявки из админ панели"""
     await callback.message.delete()
-    await cmd_requests(callback.message, db)
+    await _show_requests(callback.message, db)
 
 
 @router.callback_query(F.data == "admin_users")

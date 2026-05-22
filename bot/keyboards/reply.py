@@ -45,3 +45,14 @@ class MainKeyboard:
             keyboard=keyboard,
             resize_keyboard=True
         )
+    
+    @staticmethod
+    def create_stop_search() -> ReplyKeyboardMarkup:
+        keyboard = [
+            [KeyboardButton(text="Прекратить поиск")]
+        ]
+        
+        return ReplyKeyboardMarkup(
+            keyboard=keyboard,
+            resize_keyboard=True
+        )
